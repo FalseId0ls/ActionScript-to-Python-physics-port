@@ -1,0 +1,43 @@
+workflows:
+  wormix-macos-launcher:
+    name: Wormix macOS Launcher (Apple Silicon)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Confirm macOS build environment
+        script: |
+          set -euo pipefail
+          uname -m
+          swift --version
+          xcodebuild -version
+      - name: Test Swift launcher core
+        script: |
+          set -euo pipefail
+          cd macos-launcher
+          swift test
+      - name: Build and verify signed application
+        script: |
+          set -euo pipefail
+          cd macos-launcher
+          bash scripts/build-macos.sh
+          app=dist/WormixLauncher.app
+          test -x "$app/Contents/MacOS/ArenaGuardLauncher"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          file "$app/Contents/MacOS/ArenaGuardLauncher"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/ArenaGuardLauncher"
+      - name: Package launcher ZIP
+        script: |
+          set -euo pipefail
+          mkdir -p dist/codemagic
+          ditto -c -k --sequesterRsrc --keepParent \
+            macos-launcher/dist/WormixLauncher.app \
+            dist/codemagic/WormixLauncher-macOS-arm64.zip
+          unzip -t dist/codemagic/WormixLauncher-macOS-arm64.zip
+          shasum -a 256 dist/codemagic/WormixLauncher-macOS-arm64.zip \
+            > dist/codemagic/SHA256SUMS.txt
+    artifacts:
+      - dist/codemagic/WormixLauncher-macOS-arm64.zip
+      - dist/codemagic/SHA256SUMS.txt
