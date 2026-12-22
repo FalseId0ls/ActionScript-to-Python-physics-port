@@ -1,0 +1,107 @@
+name: Build Wormix V5 P-O macOS bundle
+
+on:
+  push:
+    branches:
+      - build/v5-p-o-macos
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patched-swf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify the pinned latest V5 input
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat tools/p_o_patch/input-parts/part-* > "$RUNNER_TEMP/wormix-v5-input-cws.swf"
+          echo "62e86107ce073ae0e16d46f115fce0020177a8dd9f36b8f3f656ff60bf4b6061  $RUNNER_TEMP/wormix-v5-input-cws.swf" | sha256sum -c -
+          python3 - <<'PY'
+          import os, pathlib, zlib
+          cws = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "wormix-v5-input-cws.swf").read_bytes()
+          assert cws[:3] == b"CWS"
+          fws = b"FWS" + cws[3:8] + zlib.decompress(cws[8:])
+          (pathlib.Path(os.environ["RUNNER_TEMP"]) / "wormix-v5-input.swf").write_bytes(fws)
+          PY
+          echo "11bdce8d7a0c63330f2ef354efa6da9d3d698cde8dcf0ce178c58e9acb808b4d  $RUNNER_TEMP/wormix-v5-input.swf" | sha256sum -c -
+
+      - name: Apply read-only O and P overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/swf
+          python3 tools/p_o_patch/add_readonly_p_o.py \
+            "$RUNNER_TEMP/wormix-v5-input.swf" \
+            dist/swf/wormix-v5-p-o.swf \
+            --report dist/swf/BUILD_VERIFICATION.json
+
+      - name: Create compressed SWF and verify both representations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, zlib
+          folder = pathlib.Path("dist/swf")
+          fws = (folder / "wormix-v5-p-o.swf").read_bytes()
+          assert fws[:3] == b"FWS"
+          cws = b"CWS" + fws[3:8] + zlib.compress(fws[8:], 9)
+          (folder / "wormix-v5-p-o-cws.swf").write_bytes(cws)
+          assert b"FWS" + cws[3:8] + zlib.decompress(cws[8:]) == fws
+          report = json.loads((folder / "BUILD_VERIFICATION.json").read_text())
+          assert hashlib.sha256(fws).hexdigest() == report["output_sha256"]
+          report["cws_sha256"] = hashlib.sha256(cws).hexdigest()
+          report["cws_fws_equal"] = True
+          (folder / "BUILD_VERIFICATION.json").write_text(json.dumps(report, indent=2) + "\n")
+          PY
+
+      - name: Upload SWF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wormix-v5-p-o-swf
+          path: dist/swf/
+          if-no-files-found: error
+          retention-days: 30
+
+  macos-launcher:
+    needs: patched-swf
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test launcher core
+        working-directory: macos-launcher
+        run: swift test
+
+      - name: Compile and verify SwiftUI application
+        working-directory: macos-launcher
+        run: bash scripts/build-macos.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wormix-v5-p-o-swf
+          path: downloaded-swf
+
+      - name: Package launcher and SWFs
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict --verbose=2 macos-launcher/dist/WormixLauncher.app
+          mkdir -p delivery/SWF
+          cp -R macos-launcher/dist/WormixLauncher.app delivery/
+          cp downloaded-swf/* delivery/SWF/
+          cp macos-launcher/README.md delivery/README.md
+          ditto -c -k --sequesterRsrc delivery Wormix-V5-P-O-macOS.zip
+          unzip -t Wormix-V5-P-O-macOS.zip
+
+      - name: Upload macOS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wormix-V5-P-O-macOS
+          path: Wormix-V5-P-O-macOS.zip
+          if-no-files-found: error
+          retention-days: 30
